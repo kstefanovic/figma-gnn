@@ -1,0 +1,111 @@
+name: Run one-shot training on RunPod
+
+on:
+  workflow_dispatch:
+
+jobs:
+  start-training:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create RunPod Pod (starts immediately)
+        id: create
+        env:
+          RUNPOD_API_KEY: ${{ secrets.RUNPOD_API_KEY }}
+          RUNPOD_NETWORK_VOLUME_ID: ${{ secrets.RUNPOD_NETWORK_VOLUME_ID }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_NAME="ghcr.io/oscarsuper42/theye-train:latest"
+          GPU_TYPE="NVIDIA GeForce RTX 4090"
+          GPU_COUNT=1
+          VCPU=4
+          CONTAINER_DISK_GB=50
+          VOLUME_MOUNT="/workspace"
+
+          payload=$(
+            jq -n \
+              --arg imageName "$IMAGE_NAME" \
+              --arg gpuType "$GPU_TYPE" \
+              --argjson gpuCount "$GPU_COUNT" \
+              --argjson vcpuCount "$VCPU" \
+              --argjson containerDiskInGb "$CONTAINER_DISK_GB" \
+              --arg volumeMountPath "$VOLUME_MOUNT" \
+              --arg networkVolumeId "$RUNPOD_NETWORK_VOLUME_ID" \
+              '{
+                cloudType: "SECURE",
+                computeType: "GPU",
+                imageName: $imageName,
+                gpuTypeIds: [$gpuType],
+                gpuCount: $gpuCount,
+                vcpuCount: $vcpuCount,
+                containerDiskInGb: $containerDiskInGb,
+                volumeMountPath: $volumeMountPath,
+                networkVolumeId: $networkVolumeId,
+                allowedCudaVersions: ["12.4"],
+                env: {
+                  INPUT_DIR: "/workspace/theye_layout_data",
+                  OUTPUT_CSV: "/workspace/gnn_training_data.csv",
+                  MODEL_OUT: "/workspace/models/gnn_layout_model.pt",
+                  MAX_PAIRS: "30",
+                  EPOCHS: "200",
+                  BATCH_SIZE: "512",
+                  LR: "0.001",
+                  MAX_RUNTIME_SECONDS: "21600"
+                }
+              }'
+          )
+
+          echo "Creating pod..."
+          resp=$(curl -sS -X POST "https://rest.runpod.io/v1/pods" \
+            -H "Authorization: Bearer $RUNPOD_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "$payload")
+
+          echo "$resp" | jq .
+          POD_ID=$(echo "$resp" | jq -r '.id')
+          if [ -z "$POD_ID" ] || [ "$POD_ID" = "null" ]; then
+            echo "Failed to create pod."
+            exit 1
+          fi
+          echo "pod_id=$POD_ID" >> $GITHUB_OUTPUT
+
+      - name: Wait for Pod to finish (poll status)
+        run: |
+          set -euo pipefail
+          POD_ID="${{ steps.create.outputs.pod_id }}"
+
+          # Poll GET /v1/pods/{podId} until desiredStatus becomes EXITED
+          for i in $(seq 1 6000); do
+            RESP=$(curl -sS --request GET \
+              --url "https://rest.runpod.io/v1/pods/${POD_ID}" \
+              --header "Authorization: Bearer ${{ secrets.RUNPOD_API_KEY }}")
+
+            STATUS=$(echo "$RESP" | python -c "import sys, json; print(json.load(sys.stdin).get('desiredStatus',''))")
+            echo "Status: $STATUS"
+
+            if [ "$STATUS" = "EXITED" ]; then
+              echo "Pod finished."
+              exit 0
+            fi
+
+            sleep 30
+          done
+
+          echo "Timed out waiting for pod to exit."
+          exit 1
+
+      - name: Stop Pod (safety)
+        if: always()
+        run: |
+          POD_ID="${{ steps.create.outputs.pod_id }}"
+          curl -sS --request POST \
+            --url "https://rest.runpod.io/v1/pods/${POD_ID}/stop" \
+            --header "Authorization: Bearer ${{ secrets.RUNPOD_API_KEY }}" || true
+
+      - name: Delete Pod (avoid any lingering costs)
+        if: always()
+        run: |
+          POD_ID="${{ steps.create.outputs.pod_id }}"
+          curl -sS --request DELETE \
+            --url "https://rest.runpod.io/v1/pods/${POD_ID}" \
+            --header "Authorization: Bearer ${{ secrets.RUNPOD_API_KEY }}" || true
